@@ -36,9 +36,9 @@ type detailLoadedMsg struct {
 	err       error
 }
 
-type panesLoadedMsg struct {
-	panes         []rex.Pane
+type workspaceLoadedMsg struct {
 	sessions      []rex.Session
+	dirs          []string
 	currentSessID string
 	available     bool
 }
@@ -93,8 +93,8 @@ type App struct {
 
 	// Rex state
 	rexAvailable  bool
-	rexPanes      []rex.Pane
 	rexSessions   []rex.Session
+	rexDirs       []string
 	currentSessID string
 
 	// UI state
@@ -166,7 +166,7 @@ func NewApp(svc *zentao.Service, state *store.AppState, rexClient *rex.Client, i
 func (a *App) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		a.spin.Tick,
-		a.discoverPanesCmd(),
+		a.discoverWorkspaceCmd(),
 		pruneImageCacheCmd(),
 	}
 	if a.svc.ActiveAccount() != nil {
@@ -306,22 +306,18 @@ func (a *App) ensureDetailCmd(card zentao.Card) tea.Cmd {
 	}
 }
 
-func (a *App) discoverPanesCmd() tea.Cmd {
+func (a *App) discoverWorkspaceCmd() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		sessions, err := a.rexClient.ListSessions(ctx)
+		ws, err := a.rexClient.DiscoverWorkspace(ctx)
 		if err != nil {
-			return panesLoadedMsg{available: false}
+			return workspaceLoadedMsg{available: false}
 		}
-		panes, curSess, err := a.rexClient.DiscoverPanes(ctx)
-		if err != nil {
-			return panesLoadedMsg{available: true, sessions: sessions}
-		}
-		return panesLoadedMsg{
-			panes:         panes,
-			sessions:      sessions,
-			currentSessID: curSess,
+		return workspaceLoadedMsg{
+			sessions:      ws.Sessions,
+			dirs:          ws.Dirs,
+			currentSessID: ws.CurrentSessionID,
 			available:     true,
 		}
 	}
@@ -347,10 +343,18 @@ func (a *App) buildPreviewCmd(cards []zentao.Card, instr string, forceFileRef bo
 	}
 }
 
+func (a *App) sessionLabelByID(sessionID string) string {
+	for _, s := range a.rexSessions {
+		if s.SessionID == sessionID {
+			return s.Label
+		}
+	}
+	return ""
+}
+
 func (a *App) executeDispatchCmd(
 	cards []zentao.Card,
 	mode dispatchTargetMode,
-	targetPane *rex.Pane,
 	spawnLayout string,
 	spawnSessID string,
 	spawnCwd string,
@@ -365,6 +369,11 @@ func (a *App) executeDispatchCmd(
 	for k, v := range a.details {
 		cached[k] = v
 	}
+	effectiveSessID := spawnSessID
+	if effectiveSessID == "" {
+		effectiveSessID = a.currentSessID
+	}
+	sessionLabel := a.sessionLabelByID(effectiveSessID)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -404,7 +413,7 @@ func (a *App) executeDispatchCmd(
 		last := store.LastDispatch{
 			TargetMode:  mode.String(),
 			SpawnLayout: spawnLayout,
-			SessionID:   spawnSessID,
+			SessionID:   effectiveSessID,
 			Cwd:         spawnCwd,
 			AutoEnter:   autoEnter,
 			FileRef:     fileRef,
@@ -425,46 +434,6 @@ func (a *App) executeDispatchCmd(
 			}
 			return dispatchDoneMsg{
 				summary:  fmt.Sprintf("✓ 已复制 %d 项提示词到剪贴板%s", len(cards), imgNote),
-				cards:    cards,
-				record:   rec,
-				last:     last,
-				warnings: res.Warnings,
-			}
-
-		case targetExisting:
-			if targetPane == nil {
-				return dispatchDoneMsg{err: fmt.Errorf("未选择目标 Rex pane")}
-			}
-			bp := targetPane.BracketedPaste
-			injRes, err := a.rexClient.InjectExisting(ctx, rex.InjectOptions{
-				BlockID:        targetPane.BlockID,
-				SessionID:      targetPane.SessionID,
-				Text:           res.Markdown,
-				FileRefText:    res.FileRefText,
-				ForceFileRef:   res.UsedFileRef,
-				AutoEnter:      autoEnter,
-				FocusAfter:     focusAfter,
-				BracketedPaste: &bp,
-			})
-			if err != nil {
-				return dispatchDoneMsg{err: err}
-			}
-			last.BlockID = targetPane.BlockID
-			last.SessionID = targetPane.SessionID
-			rec.BlockID = targetPane.BlockID
-			rec.SessionID = targetPane.SessionID
-			rec.SessionLabel = targetPane.SessionLabel
-			rec.Cwd = targetPane.Cwd
-			actionWord := "已填草稿"
-			if injRes.SentEnter {
-				actionWord = "已发送"
-			}
-			refNote := ""
-			if injRes.UsedFileRef {
-				refNote = " [文件引用]"
-			}
-			return dispatchDoneMsg{
-				summary:  fmt.Sprintf("✓ %s到 %s (%s)%s%s", actionWord, targetPane.SessionLabel, targetPane.ShortCwd(), refNote, imgNote),
 				cards:    cards,
 				record:   rec,
 				last:     last,
@@ -493,13 +462,18 @@ func (a *App) executeDispatchCmd(
 				return dispatchDoneMsg{err: err}
 			}
 			rec.BlockID = spawnRes.BlockID
-			rec.SessionID = spawnRes.SessionID
+			rec.SessionID = effectiveSessID
+			rec.SessionLabel = sessionLabel
 			rec.Cwd = spawnCwd
 			if spawnRes.BlockID != "" {
 				last.BlockID = spawnRes.BlockID
 			}
+			modeNote := "（已填草稿）"
+			if autoEnter {
+				modeNote = ""
+			}
 			return dispatchDoneMsg{
-				summary:  fmt.Sprintf("✓ 已在 Rex %s 启动 Claude Code%s", spawnLayoutLabel(spawnLayout), imgNote),
+				summary:  fmt.Sprintf("✓ 已在 Rex %s 启动 Claude Code%s%s", spawnLayoutLabel(spawnLayout), modeNote, imgNote),
 				cards:    cards,
 				record:   rec,
 				last:     last,
@@ -565,17 +539,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.syncDetailViewport()
 		return a, nil
 
-	case panesLoadedMsg:
+	case workspaceLoadedMsg:
 		a.rexAvailable = msg.available
-		a.rexPanes = msg.panes
 		a.rexSessions = msg.sessions
+		a.rexDirs = msg.dirs
 		a.currentSessID = msg.currentSessID
 		if a.dispatchModal.open {
-			a.dispatchModal.panes = msg.panes
-			a.dispatchModal.sessions = msg.sessions
-			a.dispatchModal.currentSessID = msg.currentSessID
-			a.dispatchModal.dirs = rex.CollectDirs(msg.panes)
-			a.dispatchModal.statusMsg = fmt.Sprintf("已刷新：发现 %d 个终端 pane", len(msg.panes))
+			a.dispatchModal.refreshWorkspace(msg.sessions, msg.dirs, msg.currentSessID)
+			a.dispatchModal.statusMsg = fmt.Sprintf("已刷新：%d 个会话 · %d 个候选目录", len(msg.sessions), len(msg.dirs))
 		}
 		return a, nil
 
@@ -638,7 +609,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			note += fmt.Sprintf("（%d 条警告）", len(msg.warnings))
 		}
 		a.setToast(note, false)
-		return a, a.discoverPanesCmd()
+		return a, a.discoverWorkspaceCmd()
 
 	case loginDoneMsg:
 		if msg.err != nil {
@@ -932,8 +903,8 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if c := a.currentCard(); c != nil {
 			delete(a.details, c.Key())
 		}
-		a.setToast("正在刷新禅道数据与 Rex pane…", false)
-		return a, tea.Batch(a.fetchMineCmd(true), a.discoverPanesCmd())
+		a.setToast("正在刷新禅道数据与 Rex 会话…", false)
+		return a, tea.Batch(a.fetchMineCmd(true), a.discoverWorkspaceCmd())
 	case "a":
 		a.acctModal.openList(a.svc.Accounts(), a.activeAccountID())
 		return a, nil
@@ -944,14 +915,14 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		a.dispatchModal.openFor(
 			cards,
-			a.rexPanes,
 			a.rexSessions,
+			a.rexDirs,
 			a.currentSessID,
 			a.state.LastDispatch,
 			a.state.Presets,
 			a.rexAvailable,
 		)
-		return a, a.discoverPanesCmd()
+		return a, a.discoverWorkspaceCmd()
 	case "I":
 		return a.handleQuickInject()
 	case "y":
@@ -960,7 +931,7 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.setToast("正在生成提示词并下载截图…", false)
-		return a, a.executeDispatchCmd(cards, targetClipboard, nil, "", "", "", "", false, false, false, false, "")
+		return a, a.executeDispatchCmd(cards, targetClipboard, "", "", "", "", false, false, false, false, "")
 	case "g":
 		if c := a.currentCard(); c != nil {
 			if st := a.activeAccountState(); st != nil {
@@ -1017,45 +988,30 @@ func (a *App) handleQuickInject() (tea.Model, tea.Cmd) {
 	if !a.rexAvailable {
 		mode = targetClipboard
 	}
-	if mode == targetExisting {
-		var found *rex.Pane
-		for i := range a.rexPanes {
-			if last.BlockID != "" && a.rexPanes[i].BlockID == last.BlockID {
-				p := a.rexPanes[i]
-				found = &p
-				break
-			}
+	if mode == targetNewPane {
+		cwd := strings.TrimSpace(last.Cwd)
+		if cwd == "" {
+			a.dispatchModal.openFor(cards, a.rexSessions, a.rexDirs, a.currentSessID, last, a.state.Presets, a.rexAvailable)
+			a.dispatchModal.statusMsg = "请先确认项目工作目录 (cwd) 后再使用极速注入"
+			return a, a.discoverWorkspaceCmd()
 		}
-		if found == nil {
-			// Fallback to top Claude pane if exactly one is running; otherwise open modal.
-			var claudes []rex.Pane
-			for _, p := range a.rexPanes {
-				if p.IsClaude {
-					claudes = append(claudes, p)
+		sessID := ""
+		if last.SessionID != "" {
+			for _, s := range a.rexSessions {
+				if s.SessionID == last.SessionID {
+					sessID = s.SessionID
+					break
 				}
 			}
-			if len(claudes) == 1 {
-				p := claudes[0]
-				found = &p
-			} else {
-				a.dispatchModal.openFor(cards, a.rexPanes, a.rexSessions, a.currentSessID, last, a.state.Presets, a.rexAvailable)
-				a.dispatchModal.statusMsg = "上次目标 pane 已关闭，请重新选择目标"
-				return a, a.discoverPanesCmd()
-			}
 		}
-		a.setToast("⚡ 极速注入中…", false)
-		return a, a.executeDispatchCmd(cards, targetExisting, found, last.SpawnLayout, found.SessionID, found.Cwd, last.Instruction, last.AutoEnter, last.FileRef, last.PlanMode, last.FocusAfter, "")
-	}
-	if mode == targetNewPane {
-		cwd := last.Cwd
-		if cwd == "" {
-			cwd, _ = os.Getwd()
+		if sessID == "" {
+			sessID = a.currentSessID
 		}
 		a.setToast("⚡ 极速启动新 Rex Claude pane…", false)
-		return a, a.executeDispatchCmd(cards, targetNewPane, nil, last.SpawnLayout, last.SessionID, cwd, last.Instruction, last.AutoEnter, last.FileRef, last.PlanMode, last.FocusAfter, "")
+		return a, a.executeDispatchCmd(cards, targetNewPane, last.SpawnLayout, sessID, cwd, last.Instruction, last.AutoEnter, last.FileRef, last.PlanMode, last.FocusAfter, "")
 	}
 	a.setToast("⚡ 极速复制到剪贴板…", false)
-	return a, a.executeDispatchCmd(cards, targetClipboard, nil, "", "", "", last.Instruction, false, false, false, false, "")
+	return a, a.executeDispatchCmd(cards, targetClipboard, "", "", "", last.Instruction, false, false, false, false, "")
 }
 
 func (a *App) handleDispatchModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1137,26 +1093,16 @@ func (a *App) handleDispatchModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch k {
 	case "1":
-		d.targetMode = targetExisting
-		d.section = d.firstSection()
+		d.targetMode = targetNewPane
+		d.setSection(d.firstSection())
 		return a, nil
 	case "2":
-		d.targetMode = targetNewPane
-		d.section = d.firstSection()
-		return a, nil
-	case "3":
 		d.targetMode = targetClipboard
-		d.section = d.firstSection()
+		d.setSection(d.firstSection())
 		return a, nil
 	case "R":
-		d.statusMsg = "正在重新扫描 Rex pane…"
-		return a, a.discoverPanesCmd()
-	case "t":
-		if d.targetMode == targetExisting {
-			d.showAllPanes = !d.showAllPanes
-			d.paneCursor = 0
-		}
-		return a, nil
+		d.statusMsg = "正在刷新 Rex 会话与候选目录…"
+		return a, a.discoverWorkspaceCmd()
 	case "p":
 		d.busy = true
 		d.statusMsg = "正在拉取详情与截图以生成预览…"
@@ -1198,13 +1144,6 @@ func (a *App) handleDispatchModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Section-specific navigation
 	switch d.section {
-	case secTarget:
-		vis := d.visiblePanes()
-		if (k == "j" || k == "down") && len(vis) > 0 {
-			d.paneCursor = (d.paneCursor + 1) % len(vis)
-		} else if (k == "k" || k == "up") && len(vis) > 0 {
-			d.paneCursor = (d.paneCursor - 1 + len(vis)) % len(vis)
-		}
 	case secSpawnLayout:
 		if k == "right" || k == "l" {
 			d.layoutIdx = (d.layoutIdx + 1) % len(spawnLayouts)
@@ -1244,16 +1183,15 @@ func (a *App) handleDispatchModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (a *App) submitDispatch() (tea.Model, tea.Cmd) {
 	d := &a.dispatchModal
-	if d.targetMode == targetExisting && d.selectedPane() == nil {
-		d.statusMsg = "当前无可用目标 pane，请按 2 新开 Rex Pane 或按 3 复制到剪贴板"
+	if d.targetMode == targetNewPane && !a.rexAvailable {
+		d.statusMsg = "未检测到运行中的 Rex，请按 2 复制到剪贴板"
 		return a, nil
 	}
 	d.busy = true
-	d.statusMsg = "正在拉取完整详情、下载截图并注入…"
+	d.statusMsg = "正在拉取完整详情、下载截图并下发…"
 	return a, a.executeDispatchCmd(
 		d.cards,
 		d.targetMode,
-		d.selectedPane(),
 		d.selectedLayout(),
 		d.selectedSessionID(),
 		d.selectedCwd(),
@@ -1668,19 +1606,9 @@ func (a *App) renderTopBar() string {
 		acctStr = fmt.Sprintf("%s %s%s", dot, acct.DisplayName(), syncNote)
 	}
 
-	claudeCount := 0
-	for _, p := range a.rexPanes {
-		if p.IsClaude {
-			claudeCount++
-		}
-	}
 	rexStr := styleMuted.Render("Rex: 离线(剪贴板模式)")
 	if a.rexAvailable {
-		if claudeCount > 0 {
-			rexStr = styleSuccess.Render(fmt.Sprintf("Rex: %d Claude", claudeCount))
-		} else {
-			rexStr = styleWarn.Render(fmt.Sprintf("Rex: %d 终端", len(a.rexPanes)))
-		}
+		rexStr = styleSuccess.Render(fmt.Sprintf("Rex: 已连接 (%d 会话)", len(a.rexSessions)))
 	}
 
 	header := styleHeader.Render("禅道 TUI") + "  " + acctStr + "   " + rexStr

@@ -31,7 +31,7 @@
 
 - **零手抄，一条活就是一份完整上下文**：标题、状态/优先级/归属、完整描述、最近 30 条动态备注与字段变更，一次组装成结构化 Markdown。
 - **终端里也能让 Claude 看懂禅道截图**：自动用登录态把描述和备注里的内联截图下载到本地缓存目录，在提示词中附带本地绝对路径并引导 Claude Code 用 `Read` 工具直接看图。
-- **深度感知 Rex，不打断心流**：自动扫描所有 Rex session，精准识别运行中的 Claude Code pane、对应项目目录 `cwd` 以及终端 `bracketed_paste`（mode 2004）状态——既能直接往已有会话灌草稿/发送，也能在 Rex 里一键新开 split / tab 启动全新的 `claude`（支持 `--permission-mode plan`）。
+- **深度感知 Rex，不打断心流**：自动扫描 Rex 会话与当前打开的项目目录 `cwd`，一键在 Rex 中新开右分屏 / 下分屏 / 新建 Tab 启动全新的 `claude`（支持 `--permission-mode plan`、自动回车直接发送或等待就绪后填入草稿）。
 - **宽窄屏自适应，毫秒级秒开**：基于 Bubble Tea 的原生单二进制，alt-screen 零闪烁、中文宽字符精准截断；宽屏左右双栏，作为 Rex 侧边 35% 窄分屏时自动切单栏；本机缓存快照秒开，后台静默同步。
 - **与 `dsh-zentao-panel` 无缝衔接**：1:1 复刻 [dsh-zentao-panel](https://github.com/big-li99/dsh-zentao-panel) 经过真机验证的 ZenTao 18.x 协议；若本机已有 `~/.dsh/zentao-panel/config.json`，首次启动自动只读导入多账号，零配置开箱即用。
 
@@ -40,7 +40,7 @@
 ## 界面预览
 
 ```text
- 禅道 TUI   ● 公司禅道 21:30   Rex: 3 Claude
+ 禅道 TUI   ● 公司禅道 21:30   Rex: 已连接 (3 会话)
  [1全部(12)]  2任务(5)  3Bug(6)  4需求(1)   排序:智能排序
 
 ╭────────────────────────────────────────────╮╭────────────────────────────────────────────────────╮
@@ -72,25 +72,23 @@
 ```mermaid
 flowchart LR
     ZT["禅道 18.x\n(my-work + v1 详情 + 图片)"] -->|登录态 Cookie\n会话过期静默重登| CORE["zentao-tui (zt)\n本地缓存 · HTML清洗 · 截图落盘"]
-    CORE -->|智能混合 Payload\n≤16KB Bracketed Paste\n>16KB 自动切 .md 引用| REX["Rex CLI 联动\n自动识别 Claude pane & cwd"]
-    REX -->|模式 1：注入已有会话| P1["运行中的 Claude Code\n(仅填草稿 / 自动回车)"]
-    REX -->|模式 2：新开分屏/Tab| P2["新启动 claude\n(可选 cwd & --permission-mode plan)"]
-    CORE -. 无 Rex 自动降级 .-> CLIP["macOS 剪贴板 (pbcopy)"]
+    CORE -->|智能混合 Payload\n≤16KB Bracketed Paste\n>16KB 自动切 .md 引用| REX["Rex CLI 联动\n自动汇总会话 & 项目 cwd"]
+    REX -->|模式 1：新开分屏/Tab| P1["新启动 claude\n(可选 cwd / Plan / 草稿或直接发送)"]
+    CORE -. 模式 2 / 无 Rex 自动降级 .-> CLIP["macOS 剪贴板 (pbcopy)"]
 ```
 
 ---
 
 ## 核心功能
 
-### 1. Rex × Claude Code 双模式注入
+### 1. Rex × Claude Code 一键新开与智能传输
 
-- **智能识别运行中的 Claude Code**：并发查询全部 Rex session 与终端 block 的 `process`、`title`、`modes`，自动识别运行中的 `claude` 及其工作目录 `cwd`，同 session 置顶展示，且自动排除 `zt` 自身所在的 `REX_BLOCK`。
-- **智能混合传输（防误触回车）**：
-  - 探测目标终端是否开启了 **Bracketed Paste（DEC mode 2004）**；
-  - 常规内容（`≤ 16KB`）包裹 `\x1b[200~ ... \x1b[201~` 直接贴入 Claude 输入框，零额外工具调用；
+- **新开 Rex 分屏 / Tab 启动 Claude**：支持右侧分屏 / 下方分屏 / 新建 Tab、自动从已有 Rex 会话汇总项目目录 `cwd`（也可手输）、一键开启 `--permission-mode plan`，并支持「等 Claude 就绪后填入草稿（默认）」或「直接发送启动」。
+- **草稿模式智能混合传输（防误触回车）**：
+  - 草稿模式下自动等待新启动的 Claude 开启 **Bracketed Paste（DEC mode 2004）**；
+  - 常规内容（`≤ 16KB`）包裹 `\x1b[200~ ... \x1b[201~` 直接贴入输入框，零额外工具调用；
   - 内容超长（`> 16KB`）、手动勾选「文件引用模式」或目标未开启 mode 2004 时，自动改为发送单行精简指令引用已归档的 `.md` 文件路径，杜绝多行提前换行提交。
-- **新开 Rex 分屏 / Tab 启动 Claude**：支持右侧分屏 / 下方分屏 / 新建 Tab、从已有 Rex 会话自动汇总项目目录 `cwd`（也可手输）、一键开启 `--permission-mode plan`，并支持「直接发送」或「等 Claude 就绪后填入草稿」。
-- **一键极速注入（`I`）**：记住上次成功下发的目标 pane、模式、目录与指令偏好；选中任务直接按 `I` 跳过弹层一键注入。
+- **一键极速注入（`I`）**：记住上次成功下发的布局、会话、项目目录 `cwd` 与指令偏好；选中任务直接按 `I` 跳过弹层一键新开 Claude（若上次会话已关闭则自动回落到当前会话；首次未设置 `cwd` 时会先弹层确认目录）。
 
 ### 2. 结构化提示词与截图自动落盘
 
@@ -166,9 +164,9 @@ rex split --split=left --ratio 35 -- zt
 
 | 快捷键 | 说明 |
 | :--- | :--- |
-| `1` / `2` / `3` | 切换目标模式：注入已有 Claude / 新开 Rex Pane / 仅复制剪贴板 |
-| `Tab` / `Shift+Tab` | 在目标选择、预设模板、附加指令、下发选项之间切换 |
-| `t` / `R` | 显示全部终端 pane（含普通 shell） / 重新扫描 Rex pane |
+| `1` / `2` | 切换目标模式：新开 Rex Pane / 仅复制剪贴板 |
+| `Tab` / `Shift+Tab` | 在布局会话、项目目录、预设模板、附加指令、下发选项之间切换 |
+| `R` | 重新扫描 Rex 会话与候选项目目录 |
 | `+` / `d` | 将当前附加指令存为新预设 / 删除当前选中的预设 |
 | `p` / `e` | 预览完整 Markdown 提示词 / 调用 `$EDITOR` 编辑提示词 |
 | `Enter` / `Ctrl+S` | 确认执行注入 |
@@ -184,20 +182,14 @@ rex split --split=left --ratio 35 -- zt
 zt ls
 zt ls --kind bug --json
 
-# 探测当前 Rex 中所有终端 pane（高亮运行中的 Claude Code 与 cwd）
-zt panes
-zt panes --json
-
 # 拉取指定条目完整详情 + 下载截图，输出或复制结构化提示词
 zt prompt bug 202 --copy
 zt prompt task 101 --instr "先分析改动范围，不要改代码"
 
-# 跳过 TUI，直接注入到运行中的 Claude Code pane
+# 跳过 TUI，直接在 Rex 新开分屏/Tab 启动 Claude 处理指定任务
 zt inject bug 202 --instr "仅定位根因，先不要改代码"
-zt inject bug 202 --block <block-id> --draft --file-ref
-
-# 直接在 Rex 新开右分屏以 Plan 模式启动 Claude 处理指定任务
-zt inject task 101 --new-split right --cwd /path/to/repo --plan
+zt inject bug 202 --layout below --draft --file-ref
+zt inject task 101 --layout right --cwd /path/to/repo --plan
 ```
 
 ---
@@ -232,11 +224,11 @@ make install  # 安装到 ~/.local/bin/zt 与 zentao-tui
 ### 目录结构
 
 ```text
-cmd/zt/               CLI 入口（TUI + ls / prompt / inject / panes）
+cmd/zt/               CLI 入口（TUI + ls / prompt / inject）
 internal/zentao/      禅道 18.x HTTP 客户端、HTML 解析、多账号服务与离线协议测试
 internal/store/       config.json (0600)、DSH 自动导入器与本地状态持久化
 internal/prompt/      结构化 Markdown 构建、并发截图下载与智能混合 Payload
-internal/rex/         Rex pane/Claude 探测、Bracketed Paste 注入与新开会话控制
+internal/rex/         Rex 会话/目录探测、新开 Claude Pane 控制与草稿 Bracketed Paste 注入
 internal/tui/         Bubble Tea 响应式双栏界面、派发弹层与多账号管理
 ```
 

@@ -15,37 +15,28 @@ const (
 	bracketedPasteEnd   = "\x1b[201~"
 )
 
-// InjectOptions configures injection into an existing Rex terminal block.
-type InjectOptions struct {
+type draftSendOptions struct {
 	BlockID        string
 	SessionID      string
 	Text           string
 	FileRefText    string
 	ForceFileRef   bool
-	AutoEnter      bool
 	FocusAfter     bool
 	BracketedPaste *bool // optional override; probed live when nil
 }
 
-// InjectResult summarizes how the prompt was delivered.
-type InjectResult struct {
-	BlockID            string
-	SessionID          string
+type draftSendResult struct {
 	UsedBracketedPaste bool
 	UsedFileRef        bool
-	SentEnter          bool
 	Focused            bool
 }
 
-// InjectExisting sends the prompt into an already-running Rex pane (typically Claude Code).
-func (c *Client) InjectExisting(ctx context.Context, opts InjectOptions) (InjectResult, error) {
+// sendDraft pastes a draft prompt (without pressing Enter) into a newly spawned Claude pane.
+func (c *Client) sendDraft(ctx context.Context, opts draftSendOptions) (draftSendResult, error) {
 	if strings.TrimSpace(opts.BlockID) == "" {
-		return InjectResult{}, errors.New("未指定目标 Rex pane")
+		return draftSendResult{}, errors.New("未指定目标 Rex pane")
 	}
-	res := InjectResult{
-		BlockID:   opts.BlockID,
-		SessionID: opts.SessionID,
-	}
+	var res draftSendResult
 
 	bp := false
 	if opts.BracketedPaste != nil {
@@ -64,7 +55,7 @@ func (c *Client) InjectExisting(ctx context.Context, opts InjectOptions) (Inject
 		res.UsedFileRef = true
 	}
 	if payload == "" {
-		return InjectResult{}, errors.New("提示词内容为空")
+		return draftSendResult{}, errors.New("提示词内容为空")
 	}
 
 	wire := payload
@@ -75,20 +66,6 @@ func (c *Client) InjectExisting(ctx context.Context, opts InjectOptions) (Inject
 
 	if _, err := c.runRex(ctx, []byte(wire), "send", "-b", opts.BlockID); err != nil {
 		return res, err
-	}
-
-	if opts.AutoEnter {
-		if c.enterDelay > 0 {
-			select {
-			case <-time.After(c.enterDelay):
-			case <-ctx.Done():
-				return res, ctx.Err()
-			}
-		}
-		if _, err := c.runRex(ctx, nil, "send-key", "-b", opts.BlockID, "enter"); err != nil {
-			return res, err
-		}
-		res.SentEnter = true
 	}
 
 	if opts.FocusAfter {
@@ -119,10 +96,12 @@ type SpawnOptions struct {
 
 // SpawnResult describes the newly spawned Rex pane.
 type SpawnResult struct {
-	BlockID   string
-	WindowID  string
-	SessionID string
-	Injected  bool
+	BlockID            string
+	WindowID           string
+	SessionID          string
+	Injected           bool
+	UsedBracketedPaste bool
+	UsedFileRef        bool
 }
 
 // SpawnNew opens a new Rex split or tab launching Claude Code with the prompt.
@@ -161,6 +140,7 @@ func (c *Client) SpawnNew(ctx context.Context, opts SpawnOptions) (SpawnResult, 
 	}
 	args = append(args, "--label", label, "--focus="+strconv.FormatBool(opts.FocusAfter), "--json", "--")
 
+	usedFileRef := false
 	if opts.AutoEnter {
 		// Launch Claude directly with initial prompt via positional arg to avoid shell quoting hazards.
 		planFlag := ""
@@ -168,6 +148,7 @@ func (c *Client) SpawnNew(ctx context.Context, opts SpawnOptions) (SpawnResult, 
 			planFlag = " --permission-mode plan"
 		}
 		if opts.ForceFileRef && strings.TrimSpace(opts.FileRefText) != "" {
+			usedFileRef = true
 			args = append(args, "sh", "-c", fmt.Sprintf(`exec claude%s "$1"`, planFlag), "_", strings.TrimSpace(opts.FileRefText))
 		} else if opts.PromptFile != "" {
 			args = append(args, "sh", "-c", fmt.Sprintf(`exec claude%s "$(cat "$1")"`, planFlag), "_", opts.PromptFile)
@@ -192,9 +173,10 @@ func (c *Client) SpawnNew(ctx context.Context, opts SpawnOptions) (SpawnResult, 
 	}
 	_ = json.Unmarshal(out, &created)
 	res := SpawnResult{
-		WindowID:  created.WindowID,
-		SessionID: opts.SessionID,
-		Injected:  opts.AutoEnter,
+		WindowID:    created.WindowID,
+		SessionID:   opts.SessionID,
+		Injected:    opts.AutoEnter,
+		UsedFileRef: usedFileRef,
 	}
 	if len(created.BlockIDs) > 0 {
 		res.BlockID = created.BlockIDs[0]
@@ -207,13 +189,12 @@ func (c *Client) SpawnNew(ctx context.Context, opts SpawnOptions) (SpawnResult, 
 		}
 		ready := c.waitForBracketedPaste(ctx, res.BlockID, timeout)
 		bp := ready
-		_, err := c.InjectExisting(ctx, InjectOptions{
+		draftRes, err := c.sendDraft(ctx, draftSendOptions{
 			BlockID:        res.BlockID,
 			SessionID:      opts.SessionID,
 			Text:           opts.Text,
 			FileRefText:    opts.FileRefText,
 			ForceFileRef:   opts.ForceFileRef,
-			AutoEnter:      false,
 			FocusAfter:     opts.FocusAfter,
 			BracketedPaste: &bp,
 		})
@@ -221,6 +202,8 @@ func (c *Client) SpawnNew(ctx context.Context, opts SpawnOptions) (SpawnResult, 
 			return res, fmt.Errorf("已打开 Claude pane，但填入草稿失败：%w", err)
 		}
 		res.Injected = true
+		res.UsedBracketedPaste = draftRes.UsedBracketedPaste
+		res.UsedFileRef = draftRes.UsedFileRef
 	}
 	return res, nil
 }

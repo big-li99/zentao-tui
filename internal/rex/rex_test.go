@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type recordedCall struct {
@@ -27,7 +28,7 @@ func (m *mockRunner) Run(_ context.Context, stdin []byte, name string, args ...s
 	return out, nil, err
 }
 
-func TestDiscoverPanesAndClaudeDetection(t *testing.T) {
+func TestDiscoverWorkspaceLightweight(t *testing.T) {
 	mr := &mockRunner{
 		handler: func(name string, args []string, _ []byte) ([]byte, error) {
 			cmd := strings.Join(args, " ")
@@ -36,103 +37,97 @@ func TestDiscoverPanesAndClaudeDetection(t *testing.T) {
 				return []byte(`{"sessions":[{"session_id":"session:1","label":"demo-app"},{"session_id":"session:2","label":"demo-core"}]}`), nil
 			case "session inspect session:1 --json":
 				return []byte(`{
-					"session_id":"session:1","label":"demo-app","active_window_id":"w1",
-					"windows":[{"window_id":"w1","label":"main","focused_block_id":"block:claude1",
+					"session_id":"session:1","label":"demo-app",
+					"windows":[{"window_id":"w1",
 					"layers":[{"blocks":[
-						{"block_id":"block:self","label":"zt","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"},
-						{"block_id":"block:claude1","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
+						{"block_id":"block:self","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"},
+						{"block_id":"block:app1","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
 					]}]}]
 				}`), nil
 			case "session inspect session:2 --json":
 				return []byte(`{
-					"session_id":"session:2","label":"demo-core","active_window_id":"w2",
-					"windows":[{"window_id":"w2","label":"dev","focused_block_id":"block:zsh2",
+					"session_id":"session:2","label":"demo-core",
+					"windows":[{"window_id":"w2",
 					"layers":[{"blocks":[
-						{"block_id":"block:zsh2","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
+						{"block_id":"block:core1","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
 					]}]}]
 				}`), nil
-			case "block call -b block:claude1 process":
-				return []byte(`{"foreground":{"pid":100,"name":"claude","path":"/opt/homebrew/bin/claude","cwd":"/tmp/demo-app"}}`), nil
-			case "block call -b block:claude1 title":
-				return []byte(`{"title":"✳ Claude Code"}`), nil
-			case "block call -b block:claude1 modes":
-				return []byte(`{"screen":"primary","modes":[{"name":"bracketed_paste","number":2004,"set":true}]}`), nil
-			case "block call -b block:zsh2 process":
-				return []byte(`{"foreground":{"pid":200,"name":"zsh","path":"/bin/zsh","cwd":"/tmp/demo-core"}}`), nil
-			case "block call -b block:zsh2 title":
-				return []byte(`{"title":"zsh"}`), nil
-			case "block call -b block:zsh2 modes":
-				return []byte(`{"screen":"primary","modes":[{"name":"bracketed_paste","number":2004,"set":false}]}`), nil
+			case "block call -b block:app1 process":
+				return []byte(`{"foreground":{"cwd":"/tmp/demo-app"}}`), nil
+			case "block call -b block:core1 process":
+				return []byte(`{"child":{"cwd":"/tmp/demo-core"}}`), nil
 			}
+			t.Errorf("unexpected rex command called during lightweight discovery: %s", cmd)
 			return []byte(`{}`), nil
 		},
 	}
 
 	c := NewClient(mr)
 	c.SetSelfBlock("block:self")
-	panes, curSess, err := c.DiscoverPanes(context.Background())
+	ws, err := c.DiscoverWorkspace(context.Background())
 	if err != nil {
-		t.Fatalf("DiscoverPanes failed: %v", err)
+		t.Fatalf("DiscoverWorkspace failed: %v", err)
 	}
-	if curSess != "session:1" {
-		t.Fatalf("expected current session:1, got %q", curSess)
+	if ws.CurrentSessionID != "session:1" {
+		t.Fatalf("expected current session:1, got %q", ws.CurrentSessionID)
 	}
-	if len(panes) != 2 {
-		t.Fatalf("expected 2 non-self panes, got %d", len(panes))
+	if len(ws.Sessions) != 2 {
+		t.Fatalf("expected 2 sessions, got %d", len(ws.Sessions))
 	}
-	if !panes[0].IsClaude || panes[0].BlockID != "block:claude1" || !panes[0].BracketedPaste || !panes[0].InCurrentSession {
-		t.Fatalf("expected Claude pane sorted first with BP=true: %+v", panes[0])
+	// Current session's cwd should appear before other sessions' cwd.
+	appIdx, coreIdx := -1, -1
+	for i, d := range ws.Dirs {
+		if d == "/tmp/demo-app" {
+			appIdx = i
+		}
+		if d == "/tmp/demo-core" {
+			coreIdx = i
+		}
 	}
-	if panes[1].IsClaude || panes[1].BlockID != "block:zsh2" {
-		t.Fatalf("expected zsh pane second: %+v", panes[1])
+	if appIdx < 0 || coreIdx < 0 || appIdx > coreIdx {
+		t.Fatalf("expected /tmp/demo-app before /tmp/demo-core in dirs: %v", ws.Dirs)
 	}
 }
 
-func TestInjectExistingBracketedAndFallback(t *testing.T) {
+func TestSendDraftBracketedAndFallback(t *testing.T) {
 	mr := &mockRunner{
 		handler: func(name string, args []string, _ []byte) ([]byte, error) {
 			return []byte(`{}`), nil
 		},
 	}
 	c := NewClient(mr)
-	c.SetEnterDelay(0)
 
-	// 1. Bracketed paste enabled + AutoEnter
+	// 1. Bracketed paste enabled (draft only, no enter)
 	bpTrue := true
-	res, err := c.InjectExisting(context.Background(), InjectOptions{
-		BlockID:        "block:claude1",
+	res, err := c.sendDraft(context.Background(), draftSendOptions{
+		BlockID:        "block:new1",
 		SessionID:      "session:1",
 		Text:           "line1\nline2",
 		FileRefText:    "read /tmp/p.md",
-		AutoEnter:      true,
 		FocusAfter:     true,
 		BracketedPaste: &bpTrue,
 	})
 	if err != nil {
-		t.Fatalf("InjectExisting BP failed: %v", err)
+		t.Fatalf("sendDraft BP failed: %v", err)
 	}
-	if !res.UsedBracketedPaste || res.UsedFileRef || !res.SentEnter {
-		t.Fatalf("unexpected inject result: %+v", res)
+	if !res.UsedBracketedPaste || res.UsedFileRef || !res.Focused {
+		t.Fatalf("unexpected draft result: %+v", res)
 	}
-	if len(mr.calls) < 2 || mr.calls[0].stdin != bracketedPasteStart+"line1\nline2"+bracketedPasteEnd {
+	if len(mr.calls) < 1 || mr.calls[0].stdin != bracketedPasteStart+"line1\nline2"+bracketedPasteEnd {
 		t.Fatalf("expected bracketed paste stdin, got %+v", mr.calls[0])
 	}
-	if strings.Join(mr.calls[1].args, " ") != "send-key -b block:claude1 enter" {
-		t.Fatalf("expected send-key enter, got %+v", mr.calls[1].args)
-	}
 
-	// 2. Bracketed paste disabled + multi-line text → auto fallback to single-line FileRefText
+	// 2. Bracketed paste disabled + multi-line text -> auto fallback to single-line FileRefText
 	mr.calls = nil
 	bpFalse := false
-	res2, err := c.InjectExisting(context.Background(), InjectOptions{
-		BlockID:        "block:zsh2",
+	res2, err := c.sendDraft(context.Background(), draftSendOptions{
+		BlockID:        "block:new2",
 		Text:           "line1\nline2",
 		FileRefText:    "read /tmp/p.md",
-		AutoEnter:      false,
 		BracketedPaste: &bpFalse,
 	})
 	if err != nil {
-		t.Fatalf("InjectExisting fallback failed: %v", err)
+		t.Fatalf("sendDraft fallback failed: %v", err)
 	}
 	if res2.UsedBracketedPaste || !res2.UsedFileRef || mr.calls[0].stdin != "read /tmp/p.md" {
 		t.Fatalf("expected file-ref fallback without BP, got res=%+v stdin=%q", res2, mr.calls[0].stdin)
@@ -166,5 +161,37 @@ func TestSpawnNewAutoEnterSafeArgs(t *testing.T) {
 	joined := strings.Join(mr.calls[0].args, " ")
 	if !strings.Contains(joined, "split --split=right") || !strings.Contains(joined, "--permission-mode plan") || !strings.Contains(joined, "/tmp/p.md") {
 		t.Fatalf("unexpected spawn args: %s", joined)
+	}
+}
+
+func TestSpawnNewDraftModeWaitsAndPastes(t *testing.T) {
+	mr := &mockRunner{
+		handler: func(name string, args []string, _ []byte) ([]byte, error) {
+			cmd := strings.Join(args, " ")
+			if strings.HasPrefix(cmd, "split ") {
+				return []byte(`{"block_ids":["block:draft1"],"window_id":"win:1"}`), nil
+			}
+			if cmd == "block call -b block:draft1 modes" {
+				return []byte(`{"screen":"primary","modes":[{"name":"bracketed_paste","number":2004,"set":true}]}`), nil
+			}
+			return []byte(`{}`), nil
+		},
+	}
+	c := NewClient(mr)
+	res, err := c.SpawnNew(context.Background(), SpawnOptions{
+		Layout:      "right",
+		SessionID:   "session:1",
+		Cwd:         "/tmp/demo-app",
+		AutoEnter:   false,
+		Text:        "hello\nworld",
+		FileRefText: "read /tmp/p.md",
+		FocusAfter:  true,
+		WaitTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("SpawnNew draft mode failed: %v", err)
+	}
+	if !res.Injected || !res.UsedBracketedPaste || res.BlockID != "block:draft1" {
+		t.Fatalf("unexpected draft spawn result: %+v", res)
 	}
 }

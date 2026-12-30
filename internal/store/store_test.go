@@ -94,4 +94,25 @@ func TestStatePresetsAndPersistence(t *testing.T) {
 	if !reloaded.Account("acc1").Flags["bug-202"] {
 		t.Fatalf("expected flag to survive reload")
 	}
+	if reloaded.LastDispatch.TargetMode != "new" {
+		t.Fatalf("expected default targetMode 'new', got %q", reloaded.LastDispatch.TargetMode)
+	}
+}
+
+func TestStateMigratesLegacyExistingTargetMode(t *testing.T) {
+	t.Setenv("ZENTAO_TUI_HOME", t.TempDir())
+	legacy := `{"version":1,"lastDispatch":{"targetMode":"existing","cwd":"/tmp/demo"}}`
+	if err := os.MkdirAll(HomeDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StatePath(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState()
+	if err != nil {
+		t.Fatalf("LoadState error: %v", err)
+	}
+	if st.LastDispatch.TargetMode != "new" {
+		t.Fatalf("expected legacy 'existing' to migrate to 'new', got %q", st.LastDispatch.TargetMode)
+	}
 }

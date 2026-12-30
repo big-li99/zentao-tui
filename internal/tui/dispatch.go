@@ -16,30 +16,25 @@ import (
 type dispatchTargetMode int
 
 const (
-	targetExisting dispatchTargetMode = iota
-	targetNewPane
+	targetNewPane dispatchTargetMode = iota
 	targetClipboard
 )
 
 func (m dispatchTargetMode) String() string {
 	switch m {
-	case targetNewPane:
-		return "new"
 	case targetClipboard:
 		return "clipboard"
 	default:
-		return "existing"
+		return "new"
 	}
 }
 
 func parseTargetMode(s string) dispatchTargetMode {
 	switch s {
-	case "new":
-		return targetNewPane
 	case "clipboard":
 		return targetClipboard
 	default:
-		return targetExisting
+		return targetNewPane
 	}
 }
 
@@ -59,8 +54,7 @@ func spawnLayoutLabel(l string) string {
 type dispatchSection int
 
 const (
-	secTarget dispatchSection = iota
-	secSpawnLayout
+	secSpawnLayout dispatchSection = iota
 	secSpawnCwd
 	secPreset
 	secInstr
@@ -68,32 +62,29 @@ const (
 )
 
 type dispatchModal struct {
-	open           bool
-	cards          []zentao.Card
-	targetMode     dispatchTargetMode
-	section        dispatchSection
-	panes          []rex.Pane
-	sessions       []rex.Session
-	currentSessID  string
-	showAllPanes   bool
-	paneCursor     int
-	layoutIdx      int
-	sessionIdx     int
-	dirs           []string
-	dirIdx         int
-	cwdInput       textinput.Model
-	editingCwd     bool
+	open          bool
+	cards         []zentao.Card
+	targetMode    dispatchTargetMode
+	section       dispatchSection
+	sessions      []rex.Session
+	currentSessID string
+	layoutIdx     int
+	sessionIdx    int
+	dirs          []string
+	dirIdx        int
+	cwdInput      textinput.Model
+	editingCwd    bool
 
-	presets        []store.Preset
-	presetIdx      int // 0 = 不使用预设, 1..N = presets[i-1]
-	instrInput     textinput.Model
-	editingInstr   bool
+	presets      []store.Preset
+	presetIdx    int // 0 = 不使用预设, 1..N = presets[i-1]
+	instrInput   textinput.Model
+	editingInstr bool
 
-	autoEnter      bool
-	fileRef        bool
-	planMode       bool
-	focusAfter     bool
-	optCursor      int
+	autoEnter  bool
+	fileRef    bool
+	planMode   bool
+	focusAfter bool
+	optCursor  int
 
 	// Preview sub-modal
 	previewOpen    bool
@@ -101,8 +92,8 @@ type dispatchModal struct {
 	previewText    string
 	customEditedMD string
 
-	busy           bool
-	statusMsg      string
+	busy      bool
+	statusMsg string
 }
 
 func newDispatchModal() dispatchModal {
@@ -123,8 +114,8 @@ func newDispatchModal() dispatchModal {
 
 func (d *dispatchModal) openFor(
 	cards []zentao.Card,
-	panes []rex.Pane,
 	sessions []rex.Session,
+	dirs []string,
 	currentSessID string,
 	last store.LastDispatch,
 	presets []store.Preset,
@@ -132,7 +123,6 @@ func (d *dispatchModal) openFor(
 ) {
 	d.open = true
 	d.cards = append([]zentao.Card(nil), cards...)
-	d.panes = panes
 	d.sessions = sessions
 	d.currentSessID = currentSessID
 	d.presets = presets
@@ -149,14 +139,6 @@ func (d *dispatchModal) openFor(
 		d.targetMode = targetClipboard
 	} else {
 		d.targetMode = parseTargetMode(last.TargetMode)
-		if d.targetMode == targetExisting && len(d.visiblePanes()) == 0 {
-			// If no Claude pane exists, check all panes or default to new pane cleanly.
-			if len(panes) > 0 {
-				d.showAllPanes = true
-			} else {
-				d.targetMode = targetNewPane
-			}
-		}
 	}
 
 	d.autoEnter = last.AutoEnter
@@ -176,17 +158,7 @@ func (d *dispatchModal) openFor(
 		}
 	}
 
-	// Restore pane cursor to last used block if still alive.
-	d.paneCursor = 0
-	vis := d.visiblePanes()
-	for i, p := range vis {
-		if last.BlockID != "" && p.BlockID == last.BlockID {
-			d.paneCursor = i
-			break
-		}
-	}
-
-	// Restore spawn layout & dirs.
+	// Restore spawn layout & target session.
 	d.layoutIdx = 0
 	for i, l := range spawnLayouts {
 		if l == last.SpawnLayout {
@@ -195,13 +167,30 @@ func (d *dispatchModal) openFor(
 		}
 	}
 	d.sessionIdx = 0
-	for i, s := range sessions {
-		if (last.SessionID != "" && s.SessionID == last.SessionID) || (last.SessionID == "" && s.SessionID == currentSessID) {
-			d.sessionIdx = i
-			break
+	matchedSess := false
+	if last.SessionID != "" {
+		for i, s := range sessions {
+			if s.SessionID == last.SessionID {
+				d.sessionIdx = i
+				matchedSess = true
+				break
+			}
 		}
 	}
-	d.dirs = rex.CollectDirs(panes)
+	if !matchedSess && currentSessID != "" {
+		for i, s := range sessions {
+			if s.SessionID == currentSessID {
+				d.sessionIdx = i
+				break
+			}
+		}
+	}
+
+	// Merge candidate project directories and restore last cwd.
+	d.dirs = append([]string(nil), dirs...)
+	if len(d.dirs) == 0 {
+		d.dirs = rex.CollectDirs(nil)
+	}
 	d.dirIdx = 0
 	if last.Cwd != "" {
 		found := false
@@ -224,32 +213,53 @@ func (d *dispatchModal) openFor(
 	d.section = d.firstSection()
 }
 
-func (d *dispatchModal) visiblePanes() []rex.Pane {
-	if d.showAllPanes {
-		return d.panes
-	}
-	var claude []rex.Pane
-	for _, p := range d.panes {
-		if p.IsClaude {
-			claude = append(claude, p)
+func (d *dispatchModal) refreshWorkspace(sessions []rex.Session, dirs []string, currentSessID string) {
+	prevSessID := d.selectedSessionID()
+	d.sessions = sessions
+	d.currentSessID = currentSessID
+	d.sessionIdx = 0
+	matched := false
+	if prevSessID != "" {
+		for i, s := range sessions {
+			if s.SessionID == prevSessID {
+				d.sessionIdx = i
+				matched = true
+				break
+			}
 		}
 	}
-	return claude
-}
+	if !matched && currentSessID != "" {
+		for i, s := range sessions {
+			if s.SessionID == currentSessID {
+				d.sessionIdx = i
+				break
+			}
+		}
+	}
 
-func (d *dispatchModal) selectedPane() *rex.Pane {
-	vis := d.visiblePanes()
-	if len(vis) == 0 {
-		return nil
+	curCwd := strings.TrimSpace(d.cwdInput.Value())
+	merged := append([]string(nil), dirs...)
+	if len(merged) == 0 {
+		merged = rex.CollectDirs(nil)
 	}
-	if d.paneCursor >= len(vis) {
-		d.paneCursor = len(vis) - 1
+	if curCwd != "" {
+		found := false
+		for i, dir := range merged {
+			if dir == curCwd {
+				d.dirIdx = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			merged = append([]string{curCwd}, merged...)
+			d.dirIdx = 0
+		}
+	} else if len(merged) > 0 {
+		d.dirIdx = 0
+		d.cwdInput.SetValue(merged[0])
 	}
-	if d.paneCursor < 0 {
-		d.paneCursor = 0
-	}
-	p := vis[d.paneCursor]
-	return &p
+	d.dirs = merged
 }
 
 func (d *dispatchModal) selectedSessionID() string {
@@ -276,8 +286,6 @@ func (d *dispatchModal) effectiveInstruction() string {
 
 func (d *dispatchModal) sections() []dispatchSection {
 	switch d.targetMode {
-	case targetExisting:
-		return []dispatchSection{secTarget, secPreset, secInstr, secOptions}
 	case targetNewPane:
 		return []dispatchSection{secSpawnLayout, secSpawnCwd, secPreset, secInstr, secOptions}
 	default:
@@ -293,17 +301,8 @@ func (d *dispatchModal) firstSection() dispatchSection {
 	return secPreset
 }
 
-func (d *dispatchModal) nextSection(delta int) {
-	secs := d.sections()
-	idx := 0
-	for i, s := range secs {
-		if s == d.section {
-			idx = i
-			break
-		}
-	}
-	idx = (idx + delta + len(secs)) % len(secs)
-	d.section = secs[idx]
+func (d *dispatchModal) setSection(sec dispatchSection) {
+	d.section = sec
 	d.editingInstr = d.section == secInstr
 	d.editingCwd = d.section == secSpawnCwd
 	if d.editingInstr {
@@ -316,6 +315,19 @@ func (d *dispatchModal) nextSection(delta int) {
 	} else {
 		d.cwdInput.Blur()
 	}
+}
+
+func (d *dispatchModal) nextSection(delta int) {
+	secs := d.sections()
+	idx := 0
+	for i, s := range secs {
+		if s == d.section {
+			idx = i
+			break
+		}
+	}
+	idx = (idx + delta + len(secs)) % len(secs)
+	d.setSection(secs[idx])
 }
 
 func (d *dispatchModal) applyPresetIndex(idx int) {
@@ -377,9 +389,8 @@ func (d *dispatchModal) render(width, height int) string {
 		mode  dispatchTargetMode
 		label string
 	}{
-		{targetExisting, "1 注入已有 Claude"},
-		{targetNewPane, "2 新开 Rex Pane"},
-		{targetClipboard, "3 复制剪贴板"},
+		{targetNewPane, "1 新开 Rex Pane"},
+		{targetClipboard, "2 复制剪贴板"},
 	}
 	var tabParts []string
 	for _, t := range tabs {
@@ -399,60 +410,7 @@ func (d *dispatchModal) render(width, height int) string {
 		return styleMuted.Render("  " + title)
 	}
 
-	switch d.targetMode {
-	case targetExisting:
-		vis := d.visiblePanes()
-		filterHint := "仅显示 Claude pane（按 t 显示全部）"
-		if d.showAllPanes {
-			filterHint = "显示全部终端 pane（按 t 仅看 Claude）"
-		}
-		b.WriteString(secTitle(secTarget, "目标 Rex Pane") + "  " + styleMuted.Render(filterHint))
-		b.WriteString("\n")
-		if len(vis) == 0 {
-			b.WriteString(styleMuted.Render("    未发现运行中的 Claude Code pane。按 t 查看普通 shell pane，或按 2 新开 Pane，或按 R 刷新。\n"))
-		} else {
-			maxShow := 6
-			start := 0
-			if d.paneCursor >= maxShow {
-				start = d.paneCursor - maxShow + 1
-			}
-			end := minInt(len(vis), start+maxShow)
-			for i := start; i < end; i++ {
-				p := vis[i]
-				cur := "  "
-				if i == d.paneCursor {
-					cur = "▸ "
-				}
-				badge := styleMuted.Render("shell")
-				if p.IsClaude {
-					badge = styleSuccess.Render("Claude")
-				}
-				here := ""
-				if p.InCurrentSession {
-					here = " " + styleTaskBadge.Render("[当前会话]")
-				}
-				bpTag := ""
-				if p.BracketedPaste {
-					bpTag = styleMuted.Render(" BP")
-				}
-				info := fmt.Sprintf("%s%s · %s · %s%s%s",
-					cur,
-					badge,
-					truncWidth(p.SessionLabel, 18),
-					truncWidth(p.ShortCwd(), boxW-38),
-					here,
-					bpTag,
-				)
-				if i == d.paneCursor && d.section == secTarget {
-					b.WriteString("  " + styleRowSelected.Render(info) + "\n")
-				} else {
-					b.WriteString("  " + info + "\n")
-				}
-			}
-		}
-		b.WriteString("\n")
-
-	case targetNewPane:
+	if d.targetMode == targetNewPane {
 		sessName := "当前会话"
 		if len(d.sessions) > 0 && d.sessionIdx < len(d.sessions) {
 			sessName = d.sessions[d.sessionIdx].Label
@@ -481,37 +439,31 @@ func (d *dispatchModal) render(width, height int) string {
 	b.WriteString("    " + d.instrInput.View() + "\n\n")
 
 	// Options row
-	if d.targetMode != targetClipboard {
+	if d.targetMode == targetNewPane {
 		b.WriteString(secTitle(secOptions, "下发选项") + "  " + styleMuted.Render("←/→ 移动 · Space 切换") + "\n")
 		opts := []struct {
 			label string
 			on    bool
-			show  bool
 		}{
-			{"自动回车发送", d.autoEnter, true},
-			{"文件引用模式", d.fileRef, true},
-			{"Plan 模式", d.planMode, d.targetMode == targetNewPane},
-			{"注入后切焦点", d.focusAfter, true},
+			{"自动回车发送", d.autoEnter},
+			{"文件引用模式", d.fileRef},
+			{"Plan 模式", d.planMode},
+			{"注入后切焦点", d.focusAfter},
 		}
 		var parts []string
-		visIdx := 0
-		for _, o := range opts {
-			if !o.show {
-				continue
-			}
+		for i, o := range opts {
 			mark := "[ ]"
 			if o.on {
 				mark = "[x]"
 			}
 			txt := mark + " " + o.label
-			if d.section == secOptions && visIdx == d.optCursor {
+			if d.section == secOptions && i == d.optCursor {
 				parts = append(parts, styleRowSelected.Render(txt))
 			} else if o.on {
 				parts = append(parts, styleSuccess.Render(txt))
 			} else {
 				parts = append(parts, styleMuted.Render(txt))
 			}
-			visIdx++
 		}
 		b.WriteString("    " + strings.Join(parts, "  ") + "\n\n")
 	}
@@ -523,38 +475,23 @@ func (d *dispatchModal) render(width, height int) string {
 	if d.busy {
 		b.WriteString(styleWarn.Render("正在拉取详情、下载截图并下发，请稍候…"))
 	} else {
-		b.WriteString(styleMuted.Render("Tab 切区 · 1/2/3 切模式 · p 预览 · e $EDITOR编辑 · Ctrl+S/Enter 执行 · R 刷新Pane · Esc 取消"))
+		b.WriteString(styleMuted.Render("Tab 切区 · 1/2 切模式 · p 预览 · e $EDITOR编辑 · Ctrl+S/Enter 执行 · R 刷新会话/目录 · Esc 取消"))
 	}
 	return styleModalBox.Width(boxW).Render(b.String())
 }
 
 func (d *dispatchModal) toggleCurrentOption() {
-	type optRef struct {
-		ptr  *bool
-		show bool
+	refs := []*bool{
+		&d.autoEnter,
+		&d.fileRef,
+		&d.planMode,
+		&d.focusAfter,
 	}
-	refs := []optRef{
-		{&d.autoEnter, true},
-		{&d.fileRef, true},
-		{&d.planMode, d.targetMode == targetNewPane},
-		{&d.focusAfter, true},
-	}
-	visIdx := 0
-	for _, r := range refs {
-		if !r.show {
-			continue
-		}
-		if visIdx == d.optCursor {
-			*r.ptr = !*r.ptr
-			return
-		}
-		visIdx++
+	if d.optCursor >= 0 && d.optCursor < len(refs) {
+		*refs[d.optCursor] = !*refs[d.optCursor]
 	}
 }
 
 func (d *dispatchModal) visibleOptionCount() int {
-	if d.targetMode == targetNewPane {
-		return 4
-	}
-	return 3
+	return 4
 }

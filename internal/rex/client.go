@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -40,47 +38,17 @@ type Session struct {
 	Label     string `json:"label"`
 }
 
-// Pane describes a discovered Rex terminal block enriched with process, title, and mode info.
-type Pane struct {
-	SessionID        string `json:"sessionId"`
-	SessionLabel     string `json:"sessionLabel"`
-	WindowID         string `json:"windowId"`
-	WindowLabel      string `json:"windowLabel"`
-	BlockID          string `json:"blockId"`
-	BlockLabel       string `json:"blockLabel"`
-	IsClaude         bool   `json:"isClaude"`
-	InCurrentSession bool   `json:"inCurrentSession"`
-	IsFocused        bool   `json:"isFocused"`
-	IsSelf           bool   `json:"isSelf"`
-	ForegroundName   string `json:"foregroundName,omitempty"`
-	ForegroundPath   string `json:"foregroundPath,omitempty"`
-	Cwd              string `json:"cwd,omitempty"`
-	Title            string `json:"title,omitempty"`
-	BracketedPaste   bool   `json:"bracketedPaste"`
-	AlternateScreen  bool   `json:"alternateScreen"`
-}
-
-// ShortCwd returns a compact display path (e.g., ~/my/product/zentao-tui or last 2 segments).
-func (p Pane) ShortCwd() string {
-	cwd := strings.TrimSpace(p.Cwd)
-	if cwd == "" {
-		return ""
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(cwd, home) {
-		cwd = "~" + strings.TrimPrefix(cwd, home)
-	}
-	parts := strings.Split(cwd, string(filepath.Separator))
-	if len(parts) > 4 {
-		return parts[0] + "/…/" + strings.Join(parts[len(parts)-2:], "/")
-	}
-	return cwd
+// Workspace summarizes Rex sessions, the current session (hosting zt), and deduplicated project directories.
+type Workspace struct {
+	Sessions         []Session
+	Dirs             []string
+	CurrentSessionID string
 }
 
 // Client interacts with the installed `rex` CLI.
 type Client struct {
-	runner     Runner
-	selfBlock  string
-	enterDelay time.Duration
+	runner    Runner
+	selfBlock string
 }
 
 // NewClient constructs a Rex CLI client.
@@ -89,20 +57,14 @@ func NewClient(runner Runner) *Client {
 		runner = execRunner{}
 	}
 	return &Client{
-		runner:     runner,
-		selfBlock:  strings.TrimSpace(os.Getenv("REX_BLOCK")),
-		enterDelay: 100 * time.Millisecond,
+		runner:    runner,
+		selfBlock: strings.TrimSpace(os.Getenv("REX_BLOCK")),
 	}
 }
 
 // SetSelfBlock overrides the detected REX_BLOCK (useful for tests).
 func (c *Client) SetSelfBlock(blockID string) {
 	c.selfBlock = strings.TrimSpace(blockID)
-}
-
-// SetEnterDelay overrides the delay between sending text and pressing Enter.
-func (c *Client) SetEnterDelay(d time.Duration) {
-	c.enterDelay = d
 }
 
 // SelfBlockID returns the block ID of the pane hosting this process (empty if not inside Rex).
@@ -149,17 +111,13 @@ func (c *Client) Available(ctx context.Context) bool {
 }
 
 type sessionInspectJSON struct {
-	SessionID      string `json:"session_id"`
-	Label          string `json:"label"`
-	ActiveWindowID string `json:"active_window_id"`
-	Windows        []struct {
-		WindowID       string `json:"window_id"`
-		Label          string `json:"label"`
-		FocusedBlockID string `json:"focused_block_id"`
-		Layers         []struct {
+	SessionID string `json:"session_id"`
+	Label     string `json:"label"`
+	Windows   []struct {
+		WindowID string `json:"window_id"`
+		Layers   []struct {
 			Blocks []struct {
 				BlockID     string `json:"block_id"`
-				Label       string `json:"label"`
 				CreatorName string `json:"creator_name"`
 				Flavor      string `json:"flavor"`
 			} `json:"blocks"`
@@ -168,26 +126,12 @@ type sessionInspectJSON struct {
 }
 
 type blockProcessJSON struct {
-	Foreground *procEntry  `json:"foreground"`
-	Child      *procEntry  `json:"child"`
-	Ancestors  []procEntry `json:"ancestors"`
+	Foreground *procEntry `json:"foreground"`
+	Child      *procEntry `json:"child"`
 }
 
 type procEntry struct {
-	PID         int    `json:"pid"`
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	InvokedPath string `json:"invoked_path"`
-	Argv0       string `json:"argv0"`
-	Cwd         string `json:"cwd"`
-}
-
-type blockTitleJSON struct {
-	Title string `json:"title"`
-	Owner *struct {
-		PID  int    `json:"pid"`
-		Name string `json:"name"`
-	} `json:"owner"`
+	Cwd string `json:"cwd"`
 }
 
 type blockModesJSON struct {
@@ -200,14 +144,19 @@ type blockModesJSON struct {
 	} `json:"modes"`
 }
 
-// DiscoverPanes enumerates all Rex terminal panes across all sessions and identifies Claude Code panes.
-func (c *Client) DiscoverPanes(ctx context.Context) (panes []Pane, currentSessionID string, err error) {
+// DiscoverWorkspace lists Rex sessions, identifies the current session via REX_BLOCK,
+// and harvests deduplicated project working directories from open terminal blocks.
+func (c *Client) DiscoverWorkspace(ctx context.Context) (Workspace, error) {
 	sessions, err := c.ListSessions(ctx)
 	if err != nil {
-		return nil, "", err
+		return Workspace{}, err
+	}
+	ws := Workspace{
+		Sessions: sessions,
 	}
 	if len(sessions) == 0 {
-		return nil, "", nil
+		ws.Dirs = CollectDirs(nil)
+		return ws, nil
 	}
 
 	// Inspect all sessions concurrently.
@@ -233,7 +182,12 @@ func (c *Client) DiscoverPanes(ctx context.Context) (panes []Pane, currentSessio
 	}
 	wg.Wait()
 
-	var rawPanes []Pane
+	type termBlock struct {
+		sessionID string
+		blockID   string
+		cwd       string
+	}
+	var blocks []termBlock
 	for _, si := range inspected {
 		if si == nil {
 			continue
@@ -244,102 +198,60 @@ func (c *Client) DiscoverPanes(ctx context.Context) (panes []Pane, currentSessio
 					if !isTerminalBlock(b.CreatorName, b.Flavor) {
 						continue
 					}
-					isSelf := c.selfBlock != "" && b.BlockID == c.selfBlock
-					if isSelf {
-						currentSessionID = si.SessionID
+					if c.selfBlock != "" && b.BlockID == c.selfBlock {
+						ws.CurrentSessionID = si.SessionID
+						continue
 					}
-					rawPanes = append(rawPanes, Pane{
-						SessionID:    si.SessionID,
-						SessionLabel: si.Label,
-						WindowID:     w.WindowID,
-						WindowLabel:  w.Label,
-						BlockID:      b.BlockID,
-						BlockLabel:   b.Label,
-						IsFocused:    w.WindowID == si.ActiveWindowID && b.BlockID == w.FocusedBlockID,
-						IsSelf:       isSelf,
+					blocks = append(blocks, termBlock{
+						sessionID: si.SessionID,
+						blockID:   b.BlockID,
 					})
 				}
 			}
 		}
 	}
 
-	// Enrich each pane with process, title, and modes concurrently.
-	var enrichWG sync.WaitGroup
-	enrichSem := make(chan struct{}, 8)
-	for i := range rawPanes {
-		if rawPanes[i].IsSelf {
-			continue
-		}
+	// Query process cwd concurrently (skipping title and modes for fast startup).
+	var cwdWG sync.WaitGroup
+	cwdSem := make(chan struct{}, 8)
+	for i := range blocks {
 		i := i
-		enrichWG.Add(1)
+		cwdWG.Add(1)
 		go func() {
-			defer enrichWG.Done()
-			enrichSem <- struct{}{}
-			defer func() { <-enrichSem }()
-			p := &rawPanes[i]
-			p.InCurrentSession = currentSessionID != "" && p.SessionID == currentSessionID
-
-			var proc *blockProcessJSON
-			if out, err := c.runRex(ctx, nil, "block", "call", "-b", p.BlockID, "process"); err == nil {
-				var bp blockProcessJSON
-				if json.Unmarshal(out, &bp) == nil {
-					proc = &bp
-					if bp.Foreground != nil {
-						p.ForegroundName = bp.Foreground.Name
-						p.ForegroundPath = bp.Foreground.Path
-						p.Cwd = bp.Foreground.Cwd
-					} else if bp.Child != nil {
-						p.ForegroundName = bp.Child.Name
-						p.ForegroundPath = bp.Child.Path
-						p.Cwd = bp.Child.Cwd
-					}
-				}
+			defer cwdWG.Done()
+			cwdSem <- struct{}{}
+			defer func() { <-cwdSem }()
+			out, err := c.runRex(ctx, nil, "block", "call", "-b", blocks[i].blockID, "process")
+			if err != nil {
+				return
 			}
-			var titleStr string
-			if out, err := c.runRex(ctx, nil, "block", "call", "-b", p.BlockID, "title"); err == nil {
-				var bt blockTitleJSON
-				if json.Unmarshal(out, &bt) == nil {
-					titleStr = strings.TrimSpace(bt.Title)
-					p.Title = titleStr
-				}
+			var bp blockProcessJSON
+			if json.Unmarshal(out, &bp) != nil {
+				return
 			}
-			if bp, alt, err := c.BlockModes(ctx, p.BlockID); err == nil {
-				p.BracketedPaste = bp
-				p.AlternateScreen = alt
+			if bp.Foreground != nil && strings.TrimSpace(bp.Foreground.Cwd) != "" {
+				blocks[i].cwd = bp.Foreground.Cwd
+			} else if bp.Child != nil {
+				blocks[i].cwd = bp.Child.Cwd
 			}
-			p.IsClaude = detectClaude(proc, titleStr, p.BlockLabel)
 		}()
 	}
-	enrichWG.Wait()
+	cwdWG.Wait()
 
-	// Filter out self pane so user never injects into zentao-tui itself.
-	out := make([]Pane, 0, len(rawPanes))
-	for _, p := range rawPanes {
-		if p.IsSelf {
-			continue
+	// Prefer directories from the current session first, then other sessions.
+	rawDirs := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		if ws.CurrentSessionID != "" && b.sessionID == ws.CurrentSessionID && b.cwd != "" {
+			rawDirs = append(rawDirs, b.cwd)
 		}
-		p.InCurrentSession = currentSessionID != "" && p.SessionID == currentSessionID
-		out = append(out, p)
 	}
-
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.IsClaude != b.IsClaude {
-			return a.IsClaude
+	for _, b := range blocks {
+		if (ws.CurrentSessionID == "" || b.sessionID != ws.CurrentSessionID) && b.cwd != "" {
+			rawDirs = append(rawDirs, b.cwd)
 		}
-		if a.InCurrentSession != b.InCurrentSession {
-			return a.InCurrentSession
-		}
-		if a.IsFocused != b.IsFocused {
-			return a.IsFocused
-		}
-		if a.SessionLabel != b.SessionLabel {
-			return a.SessionLabel < b.SessionLabel
-		}
-		return a.BlockID < b.BlockID
-	})
-
-	return out, currentSessionID, nil
+	}
+	ws.Dirs = CollectDirs(rawDirs)
+	return ws, nil
 }
 
 // BlockModes queries a block's terminal modes to detect bracketed paste (DEC 2004) and alternate screen.
@@ -362,8 +274,8 @@ func (c *Client) BlockModes(ctx context.Context, blockID string) (bracketedPaste
 	return bracketedPaste, alternateScreen, nil
 }
 
-// CollectDirs extracts deduplicated project directories from discovered panes + current working directory.
-func CollectDirs(panes []Pane) []string {
+// CollectDirs extracts deduplicated project directories starting with the current working directory.
+func CollectDirs(extra []string) []string {
 	seen := make(map[string]struct{})
 	var dirs []string
 	add := func(d string) {
@@ -380,51 +292,14 @@ func CollectDirs(panes []Pane) []string {
 	if wd, err := os.Getwd(); err == nil {
 		add(wd)
 	}
-	for _, p := range panes {
-		add(p.Cwd)
+	for _, d := range extra {
+		add(d)
 	}
 	return dirs
 }
 
 func isTerminalBlock(creator, flavor string) bool {
 	return strings.Contains(creator, "terminal") || strings.Contains(flavor, "terminal")
-}
-
-func detectClaude(proc *blockProcessJSON, title, blockLabel string) bool {
-	checkEntry := func(e *procEntry) bool {
-		if e == nil {
-			return false
-		}
-		for _, field := range []string{e.Name, e.Path, e.InvokedPath, e.Argv0} {
-			if strings.Contains(strings.ToLower(field), "claude") {
-				return true
-			}
-		}
-		return false
-	}
-	if proc != nil {
-		if checkEntry(proc.Foreground) || checkEntry(proc.Child) {
-			return true
-		}
-		for i := range proc.Ancestors {
-			if checkEntry(&proc.Ancestors[i]) {
-				return true
-			}
-		}
-	}
-	lowTitle := strings.ToLower(title)
-	lowLabel := strings.ToLower(blockLabel)
-	if strings.Contains(lowTitle, "claude") || strings.Contains(lowLabel, "claude") {
-		if proc == nil || proc.Foreground == nil {
-			return true
-		}
-		fg := strings.ToLower(proc.Foreground.Name)
-		// Claude Code frequently runs as a node/bun/claude process and sets window title to "✳ Claude Code".
-		if fg == "claude" || fg == "node" || fg == "bun" || strings.HasPrefix(fg, "2.") || strings.HasPrefix(fg, "1.") {
-			return true
-		}
-	}
-	return false
 }
 
 // CopyToClipboard copies text into the macOS clipboard via pbcopy.

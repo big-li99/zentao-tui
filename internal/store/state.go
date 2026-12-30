@@ -20,7 +20,7 @@ type DispatchRecord struct {
 	BlockID      string `json:"blockId,omitempty"`
 	Cwd          string `json:"cwd,omitempty"`
 	PromptFile   string `json:"promptFile,omitempty"`
-	Mode         string `json:"mode,omitempty"` // "existing" | "new" | "clipboard"
+	Mode         string `json:"mode,omitempty"` // "new" | "clipboard"
 	DispatchedAt int64  `json:"dispatchedAt"`
 }
 
@@ -41,7 +41,7 @@ type Preset struct {
 
 // LastDispatch stores the user's most recent successful dispatch settings for quick-inject.
 type LastDispatch struct {
-	TargetMode  string `json:"targetMode,omitempty"`  // "existing" | "new" | "clipboard"
+	TargetMode  string `json:"targetMode,omitempty"`  // "new" | "clipboard"
 	BlockID     string `json:"blockId,omitempty"`
 	SessionID   string `json:"sessionId,omitempty"`
 	SpawnLayout string `json:"spawnLayout,omitempty"` // "right" | "below" | "tab"
@@ -77,7 +77,7 @@ func defaultAppState() *AppState {
 		Accounts: make(map[string]*AccountState),
 		Presets:  DefaultPresets(),
 		LastDispatch: LastDispatch{
-			TargetMode:  "existing",
+			TargetMode:  "new",
 			SpawnLayout: "right",
 			AutoEnter:   false,
 			FocusAfter:  true,
@@ -161,6 +161,9 @@ func LoadState() (*AppState, error) {
 	}
 	if len(st.Presets) == 0 {
 		st.Presets = DefaultPresets()
+	}
+	if st.LastDispatch.TargetMode == "" || st.LastDispatch.TargetMode == "existing" {
+		st.LastDispatch.TargetMode = "new"
 	}
 	if st.LastDispatch.SpawnLayout == "" {
 		st.LastDispatch.SpawnLayout = "right"
