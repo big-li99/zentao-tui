@@ -199,11 +199,18 @@ func (b *Builder) Build(ctx context.Context, cards []zentao.Card, cachedDetails 
 			}()
 		}
 		wg.Wait()
+		anyDownloaded := false
 		for _, d := range downloaded {
 			res.Images = append(res.Images, d)
+			if d.LocalPath != "" {
+				anyDownloaded = true
+			}
 			if d.Err != "" {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("截图 %s 下载失败：%s", d.Name, d.Err))
 			}
+		}
+		if anyDownloaded {
+			zentao.PruneImageCache(opts.ImageCacheDir, zentao.DefaultImageDiskCacheTTL, zentao.DefaultImageDiskCacheMaxBytes)
 		}
 	}
 

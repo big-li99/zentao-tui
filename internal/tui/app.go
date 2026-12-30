@@ -167,6 +167,7 @@ func (a *App) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		a.spin.Tick,
 		a.discoverPanesCmd(),
+		pruneImageCacheCmd(),
 	}
 	if a.svc.ActiveAccount() != nil {
 		a.loadingList = true
@@ -176,6 +177,13 @@ func (a *App) Init() tea.Cmd {
 		}
 	}
 	return tea.Batch(cmds...)
+}
+
+func pruneImageCacheCmd() tea.Cmd {
+	return func() tea.Msg {
+		zentao.PruneImageCache(store.ImageCacheDir(), zentao.DefaultImageDiskCacheTTL, zentao.DefaultImageDiskCacheMaxBytes)
+		return nil
+	}
 }
 
 func (a *App) activeAccountID() string {
@@ -1319,6 +1327,7 @@ func (a *App) handleAccountModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if len(m.accounts) > 0 {
 				target := m.accounts[m.cursor]
 				_ = a.svc.RemoveAccount(target.ID)
+				_ = zentao.ClearAccountImageCache(store.ImageCacheDir(), target.ID)
 				m.openList(a.svc.Accounts(), a.activeAccountID())
 				a.switchLoadedAccount()
 				a.setToast("已移除账号："+target.DisplayName(), false)

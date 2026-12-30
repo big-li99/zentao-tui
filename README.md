@@ -95,7 +95,7 @@ flowchart LR
 ### 2. 结构化提示词与截图自动落盘
 
 - **完整上下文打包**：自动拉取 v1 富详情，合并标题、元信息、归属（项目 / 产品 / 执行 / 模块）、工时、完整描述 / 重现步骤与最近动态（最多 30 条）。
-- **截图真正可见**：自动用禅道登录态下载描述及备注中的截图至 `~/.config/zentao-tui/cache/images/`（带同源 + 路径白名单防 SSRF、魔数校验与本地磁盘缓存），在提示词末尾生成本地绝对路径清单提示 Claude 使用 `Read` 查看。
+- **截图真正可见**：自动用禅道登录态下载描述及备注中的截图至 `~/.config/zentao-tui/cache/images/`（带同源 + 路径白名单防 SSRF、魔数校验、本地磁盘缓存与 7 天 / 100MB LRU 自动清理），在提示词末尾生成本地绝对路径清单提示 Claude 使用 `Read` 查看。
 - **多选批量 & 预设模板 & `$EDITOR` 编辑**：`Space` 跨分类多选批量合并；内置 4 套常用处理要求预设（支持增删，最多 12 条）；下发前可按 `p` 预览完整 Markdown，按 `e` 调 `$EDITOR` 微调。
 
 ### 3. 高效列表、缓存与闭环追踪
@@ -211,7 +211,7 @@ zt inject task 101 --new-split right --cwd /path/to/repo --plan
 ├── config.json        # 多账号凭据与 30 天免登 cookie（权限 0600，不进 git）
 ├── state.json         # 本机列表快照、派发记录、标星/隐藏、指令预设与上次偏好（0600）
 ├── prompts/           # 每次生成的提示词 Markdown 归档（自动保留最近 100 份）
-└── cache/images/      # 按账号隔离的禅道截图本地缓存（供 Claude Code Read 查看）
+└── cache/images/      # 按账号隔离的禅道截图本地缓存（7 天过期 + 100MB LRU 自动清理，删账号同步清除）
 ```
 
 > 首次自动导入 `~/.dsh/zentao-panel/config.json` 为**纯只读**操作，绝不修改或影响 DSH 的配置与登录态。

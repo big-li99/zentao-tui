@@ -11,8 +11,7 @@ test:
 
 install: build
 	mkdir -p $(INSTALL_DIR)
-	cp bin/$(BIN) $(INSTALL_DIR)/$(BIN)
-	chmod 755 $(INSTALL_DIR)/$(BIN)
+	install -m 755 bin/$(BIN) $(INSTALL_DIR)/$(BIN)
 	ln -sf $(INSTALL_DIR)/$(BIN) $(INSTALL_DIR)/zentao-tui
 
 clean:

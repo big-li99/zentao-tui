@@ -624,6 +624,8 @@ func (svc *Service) DownloadImage(ctx context.Context, imgURL, cacheRoot string)
 	}
 	dest := filepath.Join(dir, prefix+"_"+baseName)
 	if st, err := os.Stat(dest); err == nil && st.Size() > 0 {
+		now := time.Now()
+		_ = os.Chtimes(dest, now, now)
 		return dest, nil
 	}
 
